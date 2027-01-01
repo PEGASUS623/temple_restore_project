@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Temple Restore</title>
+<link href="https://fonts.googleapis.com/css2?family=IM+Fell+English&family=Tiro+Devanagari+Hindi&display=swap" rel="stylesheet">
+<script type="module" src="https://cdn.jsdelivr.net/npm/@google/model-viewer@4.0.0/dist/model-viewer.min.js"></script>
+<style>
+:root{--paper:#d8d3c4;--ink:#1c1b18;--red:#7e1f17;--green:#3f5b4c;--brass:#8c6a24;--plate:#e6e2d6;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--paper:#1f1e1b;--ink:#e6e2d6;--red:#c9584a;--green:#8fb39f;--brass:#b8944a;--plate:#2b2a26;color-scheme:dark}}
+body{margin:0;background:var(--paper);color:var(--ink);font:17px/1.6 "Tiro Devanagari Hindi",Georgia,serif}
+.band{height:18px;background:radial-gradient(circle at 50% 0,var(--red) 11px,transparent 12px) 0 0/30px 18px;border-top:4px solid var(--brass)}
+main{max-width:960px;margin:auto;padding:24px}
+h1,h2{font-family:"IM Fell English",Georgia,serif;font-weight:400;margin:0 0 8px}
+h1{font-size:2.8rem}
+section{border-top:3px double var(--brass);padding:24px 0}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:20px}
+label{display:block;margin-bottom:10px}
+input,select,textarea{display:block;width:100%;box-sizing:border-box;font:inherit;color:inherit;background:var(--plate);border:1px solid var(--brass);padding:8px}
+button{font:inherit;background:var(--red);color:var(--paper);border:0;padding:10px 18px;margin:4px 8px 4px 0;cursor:pointer}
+button:disabled{opacity:.5}
+:focus-visible{outline:3px solid var(--green)}
+img{max-width:100%}
+model-viewer{width:100%;height:440px;background:var(--plate);border:1px solid var(--brass)}
+a{color:var(--red)}
+#status{color:var(--red)}
+.note{color:var(--green)}
+#sheet{display:none}
+@media print{body{background:#fff;color:#000}.band,main{display:none}#sheet{display:block;padding:20px}#sheet img{max-width:48%;max-height:300px;margin:4px}}
+</style>
+</head>
+<body>
+<div class="band"></div>
+<main>
+<h1>Temple Restore</h1>
+<p>A record of damaged temple pillars, and a proposal for their repair.</p>
+
+<section>
+<h2>The photograph</h2>
+<div class="two">
+<label>Damaged pillar<input type="file" id="damaged" accept="image/*"></label>
+<label>Sister pillar, if one is intact (optional)<input type="file" id="sister" accept="image/*"></label>
+<label>What is in the photograph?<select id="mode"><option value="Carving panel">Carved panel</option><option value="Square pillar">Square pillar</option><option value="Sculpture (AI)">Sculpture (needs a GPU)</option></select></label>
+<label>Detection threshold (lower finds more)<input type="range" id="conf" min="0.05" max="0.6" step="0.05" value="0.15"></label>
+</div>
+<label>Workshop link (the gradio.live address from Colab)<input type="url" id="link" placeholder="https://….gradio.live"></label>
+<button id="go">Find damage</button>
+<p id="status" role="status"></p>
+</section>
+
+<section id="results" hidden>
+<h2>Damage found</h2>
+<div class="two"><img id="marked" alt="Photograph with damaged areas outlined"><ol id="list"></ol></div>
+<h2>Repair proposals</h2>
+<div id="options"></div>
+<div class="two">
+<div><h2>As it stands</h2><model-viewer id="before" camera-controls alt="Damaged pillar in 3D"></model-viewer></div>
+<div><h2>Proposed restoration</h2><model-viewer id="after" camera-controls alt="Restored pillar in 3D"></model-viewer><p class="note">Proposed restoration. Not verified by an expert.</p></div>
+</div>
+</section>
+
+<section>
+<h2>Report to the authorities</h2>
+<form id="report">
+<div class="two">
+<label>Temple name<input name="Temple" required></label>
+<label>Village or town<input name="Place" required></label>
+<label>District<input name="District" required></label>
+<label>State<input name="State" required></label>
+<label>Which pillar<input name="Pillar"></label>
+<label>Your name and contact<input name="Reporter" required></label>
+</div>
+<label>Notes<textarea name="Notes" rows="3"></textarea></label>
+<button>Prepare report</button>
+</form>
+<p id="after-report" hidden><button id="print">Print or save as PDF</button><button id="copy">Copy text</button><a href="https://pgportal.gov.in" target="_blank" rel="noopener">Open the government grievance portal</a> and attach the PDF.</p>
+<ul id="log"></ul>
+</section>
+</main>
+<div id="sheet"></div>
+
+<script type="module">
+import {Client, handle_file} from "https://cdn.jsdelivr.net/npm/@gradio/client@1.19.1/dist/index.min.js";
+const $ = id => document.getElementById(id);
+const el = (tag, text) => Object.assign(document.createElement(tag), {textContent: text});
+let app, mode, damage = [], text = "";
+try { $("link").value = localStorage.workshop || ""; } catch {}
+
+async function busy(message, task) {
+  const buttons = [$("go"), ...$("options").children];
+  buttons.forEach(b => b.disabled = true);
+  $("status").textContent = message;
+  try { await task(); $("status").textContent = ""; }
+  catch (e) { $("status").textContent = "That did not work: " + (e.message || "check the workshop link and that Colab is still running."); }
+  finally { [$("go"), ...$("options").children].forEach(b => b.disabled = false); }
+}
+
+const plain = c => c.includes("sister") ? "Copied from the sister pillar"
+  : c.includes("LaMa") ? "Filled from the surrounding stone" : "Second filled version";
+
+async function choose(url) {
+  $("after").removeAttribute("src");
+  const blob = await (await fetch(url)).blob();
+  const r = await app.predict("/model", [handle_file(blob), mode]);
+  $("after").src = r.data[0].url;
+}
+
+$("go").onclick = () => busy("Finding damage and building the models. The first run takes several minutes.", async () => {
+  const photo = $("damaged").files[0], sister = $("sister").files[0], link = $("link").value.trim();
+  if (!photo || !link) throw Error("Add the damaged photograph and the workshop link.");
+  try { localStorage.workshop = link; } catch {}
+  $("results").hidden = true;
+  $("options").replaceChildren();
+  $("after").removeAttribute("src");
+  mode = $("mode").value;
+  app = await Client.connect(link);
+  const r = await app.predict("/analyse", [handle_file(photo), sister ? handle_file(sister) : null, mode, +$("conf").value]);
+  const [marked, proposals, before, info] = r.data;
+  damage = info.damage;
+  $("marked").src = marked.url;
+  $("before").src = before.url;
+  $("list").replaceChildren(...damage.map(d => el("li", d)));
+  $("results").hidden = false;
+  for (const p of proposals) {
+    const b = el("button", plain(p.caption));
+    b.onclick = () => busy("Building the restored model.", () => choose(p.image.url));
+    $("options").append(b);
+  }
+  if (!proposals.length) throw Error("No repair could be proposed. Try adding a sister pillar.");
+  await choose(proposals[0].image.url);
+});
+
+function showLog() {
+  try {
+    $("log").replaceChildren(...JSON.parse(localStorage.reports || "[]").map(x => el("li", x)));
+  } catch {}
+}
+showLog();
+
+$("report").onsubmit = e => {
+  e.preventDefault();
+  const ref = "TR-" + Date.now().toString(36).toUpperCase();
+  const lines = [...new FormData(e.target)].map(([k, v]) => k + ": " + v);
+  text = ["Request to restore a damaged temple pillar", "Reference: " + ref, "Date: " + new Date().toLocaleDateString("en-IN"), ...lines, "Damage detected by software (please verify):", ...damage].join("\n");
+  const sheet = $("sheet");
+  sheet.replaceChildren(...text.split("\n").map(l => el("p", l)));
+  if (!$("results").hidden) {
+    const sources = [$("marked").src];
+    for (const v of [$("before"), $("after")]) if (v.loaded) sources.push(v.toDataURL());
+    sheet.append(...sources.map(src => Object.assign(new Image(), {src})), el("p", "The restored view is a computer-made proposal, not verified by an expert."));
+  }
+  $("after-report").hidden = false;
+  try {
+    const all = JSON.parse(localStorage.reports || "[]");
+    all.unshift(ref + ", " + e.target.Temple.value + ", " + new Date().toLocaleDateString("en-IN"));
+    localStorage.reports = JSON.stringify(all.slice(0, 20));
+  } catch {}
+  showLog();
+};
+$("print").onclick = () => window.print();
+$("copy").onclick = () => navigator.clipboard.writeText(text).then(() => $("copy").textContent = "Copied");
+</script>
+</body>
+</html>
